@@ -37307,11 +37307,9 @@ fn spawn_coop_peer_ped(
         reset_alpha(new_ped);
     }
     call_damage_proof(base, rvas, new_ped, true);
-    if rvas.fn_ped_set_mission_owner != 0 {
-        let set_own: extern "system" fn(u64, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_ped_set_mission_owner) as usize) };
-        set_own(new_ped, 6);
-    }
+    // Deliberately NOT marked as a player-owned/swap ped (`ped_set_mission_owner(6)`): the proxy must
+    // behave as a plain world NPC, not as the player's story partner.
+    harden_coop_peer_ped(base, rvas, new_ped);
     if rvas.fn_clear_ped_tasks != 0 {
         let clr: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
@@ -37319,6 +37317,18 @@ fn spawn_coop_peer_ped(
     }
     COOP_DIAG_PED_SPAWNED.fetch_add(1, Ordering::Relaxed);
     new_ped
+}
+
+/// Strips the "story partner / group buddy" behaviour from a co-op proxy ped so the engine's own AI
+/// (partner idle/follow, aimed-at and gunfire reactions) stops fighting the networked pose.
+fn harden_coop_peer_ped(base: u64, rvas: &RvaTable, ped: u64) {
+    set_ped_config_flag(base, rvas, ped, 17, true); // PCF_BlockNonTempEvents: ignore shots/aiming/etc.
+    set_ped_config_flag(base, rvas, ped, 222, false); // PCF_NeverLeavesGroup
+    set_ped_config_flag(base, rvas, ped, 443, false); // PCF_FollowLeaderRunToEnterTransport
+    set_ped_config_flag(base, rvas, ped, 224, true); // PCF_BlockGroupPedAimedAtResponse
+    set_ped_config_flag(base, rvas, ped, 183, false); // PCF_PedIsEnemyToPlayer
+    set_ped_config_flag(base, rvas, ped, 464, true); // PCF_CanBeAttackedByFriendlyPed: player may shoot near it
+    set_ped_config_flag(base, rvas, ped, 193, true); // PCF_DontAttackPlayerWithoutWantedLevel
 }
 
 /// Main-thread tick pump for Experimental IPv6 / UDP P2P Free-Roam Co-Op (`0.00 ms` when OFF,
@@ -37614,6 +37624,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         if p_ptr <= 0x10000 {
             continue;
+        }
+
+        // Engine AI can re-assert partner flags; keep the proxy a plain NPC (2 Hz).
+        if tick % 30 == 0 {
+            harden_coop_peer_ped(base, rvas, p_ptr);
         }
 
         // Re-dress the proxy when the partner changes outfits.
