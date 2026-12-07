@@ -13351,17 +13351,18 @@ fn finish_prop_spawn(
     finish_prop_spawn_at(base, rvas, hash64, model_id, spawn_pos, dynamic, invincible);
 }
 
-fn finish_prop_spawn_at(
+/// Direct `CObjectPopulation::CreateObject` request shared by local spawns and mirrored remote
+/// props. Returns the request id (`-1` = rejected) and the pre-existing same-model objects nearby.
+fn create_prop_direct(
     base: u64,
     rvas: &RvaTable,
     hash64: u64,
     model_id: u32,
     spawn_pos: [f32; 3],
     dynamic: bool,
-    invincible: bool,
-) {
+) -> Option<(i32, Vec<u64>)> {
     if rvas.fn_object_params_init == 0 || rvas.fn_create_object_direct == 0 {
-        return;
+        return None;
     }
 
     // Snapshot any pre-existing `CObject*` of the same model within 8.5m BEFORE creating our
@@ -13415,6 +13416,23 @@ fn finish_prop_spawn_at(
     ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
     let req_id = create_direct(&mut params, &z0, &z1, &z2, &z3);
     DIAG_LAST_PROP_REQ.store(req_id as u32, Ordering::Relaxed);
+    Some((req_id, pre_existing))
+}
+
+fn finish_prop_spawn_at(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    model_id: u32,
+    spawn_pos: [f32; 3],
+    dynamic: bool,
+    invincible: bool,
+) {
+    let Some((req_id, pre_existing)) =
+        create_prop_direct(base, rvas, hash64, model_id, spawn_pos, dynamic)
+    else {
+        return;
+    };
 
     if req_id != -1 {
         // Direct async object creation accepted: locate the newly spawned `CObject*` in `g_ObjectPool`!
@@ -36497,6 +36515,10 @@ fn despawn_coop_entities(
             } else if let Some(d) = destroy_fallback {
                 d(ptr, 0);
             }
+        } else if trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, ptr)
+            && let Some(d) = destroy_fallback
+        {
+            d(ptr, 0);
         }
     }
 }
@@ -36509,6 +36531,7 @@ fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
     if let Ok(mut v) = COOP_PEERS_ANIMATED.lock() {
         v.clear();
     }
+    reset_coop_runtime_state(base, rvas);
     let mut to_despawn = crate::coop::leave_lobby();
     for veh_ptr in unconsumed_vehs {
         if veh_ptr > 0x10000 && !to_despawn.contains(&veh_ptr) {
@@ -36673,7 +36696,7 @@ fn plan_coop_peer_locomotion(
     if speed < min_speed {
         return None;
     }
-    let lead = (speed * 0.6).clamp(1.5, 4.0);
+    let lead = (speed * 0.8).clamp(2.0, 5.0);
     let goal = [
         target_pos[0] + peer_vel[0] / speed * lead,
         target_pos[1] + peer_vel[1] / speed * lead,
@@ -36701,6 +36724,386 @@ fn plan_coop_peer_locomotion(
         move_blend_ratio: mbr,
         snap: lag > 6.0,
     })
+}
+
+/// Streaming pin for a remote peer's ped model (released when the lobby is left).
+struct CoopModelPin {
+    hash64: u64,
+    token: u32,
+    tries: u32,
+}
+
+static COOP_MODEL_PINS: Mutex<Vec<CoopModelPin>> = Mutex::new(Vec::new());
+/// Last outfit hash applied to each peer's proxy ped (`peer_id`, `outfit_hash`).
+static COOP_PEER_OUTFITS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// Stable network ids for locally spawned props (`ptr`, `hash64`, `net_id`).
+static COOP_PROP_NET_IDS: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
+static COOP_NEXT_PROP_NET_ID: AtomicU32 = AtomicU32::new(1);
+static COOP_SHARED_PROPS_CACHE: Mutex<Vec<crate::coop::SharedProp>> = Mutex::new(Vec::new());
+
+/// In-flight creation of a mirrored remote prop, waiting for its `CObject*` to appear in the pool.
+struct CoopPropJob {
+    peer_id: u32,
+    net_id: u32,
+    hash64: u64,
+    pos: [f32; 3],
+    heading_deg: f32,
+    pre_existing: Vec<u64>,
+    retries_left: u32,
+}
+
+static COOP_PROP_JOBS: Mutex<Vec<CoopPropJob>> = Mutex::new(Vec::new());
+
+/// Pins a non-blocking stream request for a peer's ped model and returns how many spawn attempts
+/// have waited on it, so the caller can fall back to the local model if it never loads.
+fn coop_stream_peer_model(base: u64, rvas: &RvaTable, hash64: u64, model_id: u32) -> u32 {
+    let Ok(mut pins) = COOP_MODEL_PINS.try_lock() else {
+        return 0;
+    };
+    if let Some(pin) = pins.iter_mut().find(|p| p.hash64 == hash64) {
+        pin.tries += 1;
+        return pin.tries;
+    }
+    if pins.len() >= 16 || !has_model_request_api(rvas) {
+        return u32::MAX;
+    }
+    let mut token = 0u32;
+    let _ = request_model_nonblocking(base, rvas, &mut token, model_id);
+    pins.push(CoopModelPin {
+        hash64,
+        token,
+        tries: 1,
+    });
+    1
+}
+
+fn coop_peer_applied_outfit(peer_id: u32) -> u32 {
+    COOP_PEER_OUTFITS
+        .try_lock()
+        .ok()
+        .and_then(|v| v.iter().find(|(id, _)| *id == peer_id).map(|(_, h)| *h))
+        .unwrap_or(0)
+}
+
+fn set_coop_peer_applied_outfit(peer_id: u32, outfit_hash: u32) {
+    if let Ok(mut v) = COOP_PEER_OUTFITS.try_lock() {
+        if let Some(entry) = v.iter_mut().find(|(id, _)| *id == peer_id) {
+            entry.1 = outfit_hash;
+        } else {
+            v.push((peer_id, outfit_hash));
+        }
+    }
+}
+
+/// Releases every streaming pin and clears per-lobby co-op bookkeeping.
+fn reset_coop_runtime_state(base: u64, rvas: &RvaTable) {
+    if let Ok(mut pins) = COOP_MODEL_PINS.lock() {
+        for pin in pins.iter_mut() {
+            release_str_request(base, rvas, &mut pin.token);
+        }
+        pins.clear();
+    }
+    if let Ok(mut v) = COOP_PEER_OUTFITS.lock() {
+        v.clear();
+    }
+    if let Ok(mut v) = COOP_PROP_NET_IDS.lock() {
+        v.clear();
+    }
+    if let Ok(mut v) = COOP_SHARED_PROPS_CACHE.lock() {
+        v.clear();
+    }
+    // In-flight prop jobs are intentionally kept: when their object appears it is no longer
+    // owned by any peer and `step_coop_prop_jobs` destroys it instead of leaking it.
+    if let Ok(mut v) = COOP_PEERS_ANIMATED.lock() {
+        v.clear();
+    }
+}
+
+/// Snapshots the props this player placed with the Object Spooner (free-standing only) so they
+/// can be mirrored to every peer. Falls back to the previous snapshot if a lock is contended.
+fn collect_coop_shared_props(base: u64, rvas: &RvaTable) -> Vec<crate::coop::SharedProp> {
+    let cached = || {
+        COOP_SHARED_PROPS_CACHE
+            .try_lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    };
+    let Ok(spooner) = SPOONER_STATE.try_lock() else {
+        return cached();
+    };
+    let Ok(mut ids) = COOP_PROP_NET_IDS.try_lock() else {
+        return cached();
+    };
+    let mut out: Vec<crate::coop::SharedProp> = Vec::new();
+    for ent in spooner
+        .entities
+        .iter()
+        .filter(|e| e.kind == 0 && !e.attached && e.hash64 != 0)
+    {
+        if out.len() >= crate::coop::MAX_SHARED_PROPS {
+            break;
+        }
+        if !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, ent.ptr) {
+            continue;
+        }
+        let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(ent.ptr, rvas) else {
+            continue;
+        };
+        let net_id = match ids
+            .iter()
+            .find(|(p, h, _)| *p == ent.ptr && *h == ent.hash64)
+        {
+            Some(&(_, _, id)) => id,
+            None => {
+                let id = COOP_NEXT_PROP_NET_ID.fetch_add(1, Ordering::Relaxed);
+                ids.push((ent.ptr, ent.hash64, id));
+                id
+            }
+        };
+        out.push(crate::coop::SharedProp {
+            net_id,
+            hash64: ent.hash64,
+            pos,
+            heading_deg: (-fwd[0]).atan2(fwd[1]).to_degrees(),
+        });
+    }
+    // Forget ids of deleted props so a recycled pointer is never mistaken for the old prop.
+    ids.retain(|(_, _, id)| out.iter().any(|p| p.net_id == *id));
+    if let Ok(mut c) = COOP_SHARED_PROPS_CACHE.try_lock() {
+        c.clone_from(&out);
+    }
+    out
+}
+
+/// Starts creating a mirrored copy of a remote peer's prop (frozen, free-standing).
+fn request_coop_prop_spawn(
+    base: u64,
+    rvas: &RvaTable,
+    peer_id: u32,
+    prop: &crate::coop::RemotePropState,
+) {
+    let Ok(mut jobs) = COOP_PROP_JOBS.try_lock() else {
+        return;
+    };
+    if jobs.len() >= 16
+        || jobs
+            .iter()
+            .any(|j| j.peer_id == peer_id && j.net_id == prop.net_id)
+    {
+        return;
+    }
+    let model_id = resolve_model_id_any(base, rvas, prop.hash64);
+    if (model_id & 0x3F_FFFF) == 0x3F_FFFF {
+        return;
+    }
+    let Some((req_id, pre_existing)) =
+        create_prop_direct(base, rvas, prop.hash64, model_id, prop.pos, false)
+    else {
+        return;
+    };
+    if req_id == -1 {
+        return;
+    }
+    jobs.push(CoopPropJob {
+        peer_id,
+        net_id: prop.net_id,
+        hash64: prop.hash64,
+        pos: prop.pos,
+        heading_deg: prop.heading_deg,
+        pre_existing,
+        retries_left: 60,
+    });
+}
+
+/// Binds freshly created remote props to their `CObject*`, freezes them and applies the exact pose.
+fn step_coop_prop_jobs(base: u64, rvas: &RvaTable, claimed: &[u64]) {
+    let Ok(mut jobs) = COOP_PROP_JOBS.try_lock() else {
+        return;
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let mut exclude: Vec<u64> = SPOONER_STATE
+        .try_lock()
+        .map(|s| s.entities.iter().map(|e| e.ptr).collect())
+        .unwrap_or_default();
+    exclude.extend_from_slice(claimed);
+    jobs.retain_mut(|job| {
+        let mut skip = exclude.clone();
+        skip.extend_from_slice(&job.pre_existing);
+        let Some(obj) = trainer::find_nearest_object_in_pool_by_hash(
+            base,
+            rvas,
+            job.pos,
+            8.5,
+            &skip,
+            job.hash64,
+        ) else {
+            job.retries_left = job.retries_left.saturating_sub(1);
+            return job.retries_left > 0;
+        };
+        if rvas.fn_reset_entity_alpha != 0 {
+            let reset_alpha: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+            reset_alpha(obj);
+        }
+        if rvas.fn_phys_freeze != 0 {
+            let freeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            freeze(obj);
+        }
+        let (s, c) = job.heading_deg.to_radians().sin_cos();
+        let _ = teleport_entity_native(
+            base,
+            rvas,
+            obj,
+            job.pos,
+            Some(([c, s, 0.0], [-s, c, 0.0])),
+            true,
+        );
+        exclude.push(obj);
+        // If the peer/prop vanished while the object was being created, destroy the orphan.
+        if !crate::coop::set_peer_prop_ptr(job.peer_id, job.net_id, obj)
+            && rvas.fn_destroy_entity != 0
+        {
+            let destroy: extern "system" fn(u64, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+            destroy(obj, 0);
+        }
+        false
+    });
+}
+
+/// Keeps one peer's mirrored props alive, posed, and (re)created when missing.
+fn step_coop_peer_props(
+    base: u64,
+    rvas: &RvaTable,
+    peer: &crate::coop::RemotePeerRenderState,
+    tick: u64,
+) {
+    for prop in &peer.props {
+        let live = prop.spawned_ptr > 0x10000
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, prop.spawned_ptr);
+        if live {
+            if tick % 6 != 0 {
+                continue;
+            }
+            let Some((_, cur_fwd, _, cur_pos)) =
+                trainer::read_entity_basis_and_pos(prop.spawned_ptr, rvas)
+            else {
+                continue;
+            };
+            let d_sq = (cur_pos[0] - prop.pos[0]).powi(2)
+                + (cur_pos[1] - prop.pos[1]).powi(2)
+                + (cur_pos[2] - prop.pos[2]).powi(2);
+            let cur_h = (-cur_fwd[0]).atan2(cur_fwd[1]).to_degrees();
+            let mut dh = (cur_h - prop.heading_deg).abs() % 360.0;
+            if dh > 180.0 {
+                dh = 360.0 - dh;
+            }
+            if d_sq > 0.0025 || dh > 1.5 {
+                let (s, c) = prop.heading_deg.to_radians().sin_cos();
+                let _ = teleport_entity_native(
+                    base,
+                    rvas,
+                    prop.spawned_ptr,
+                    prop.pos,
+                    Some(([c, s, 0.0], [-s, c, 0.0])),
+                    true,
+                );
+            }
+        } else {
+            if prop.spawned_ptr > 0x10000 {
+                let _ = crate::coop::set_peer_prop_ptr(peer.peer_id, prop.net_id, 0);
+            }
+            if tick % 15 == 0 {
+                request_coop_prop_spawn(base, rvas, peer.peer_id, prop);
+            }
+        }
+    }
+}
+
+/// Returns the local player's current vehicle when it is the one a peer is sitting in: same model,
+/// within a few metres, heading the same way and moving at the same velocity. This avoids spawning
+/// a duplicate copy when both players share a car, without swallowing a different same-model car
+/// that merely drives alongside.
+fn local_vehicle_shared_with_peer(
+    local: Option<(u64, u64, [f32; 3], f32, [f32; 3])>,
+    peer_veh_model: u64,
+    peer_veh_pos: [f32; 3],
+    peer_heading_deg: f32,
+    peer_vel: [f32; 3],
+) -> Option<u64> {
+    let (veh, model, pos, heading_deg, vel) = local?;
+    let dist_sq = (pos[0] - peer_veh_pos[0]).powi(2)
+        + (pos[1] - peer_veh_pos[1]).powi(2)
+        + (pos[2] - peer_veh_pos[2]).powi(2);
+    let mut dh = (heading_deg - peer_heading_deg).abs() % 360.0;
+    if dh > 180.0 {
+        dh = 360.0 - dh;
+    }
+    let dv_sq = (vel[0] - peer_vel[0]).powi(2)
+        + (vel[1] - peer_vel[1]).powi(2)
+        + (vel[2] - peer_vel[2]).powi(2);
+    (veh > 0x10000
+        && peer_veh_model != 0
+        && model == peer_veh_model
+        && dist_sq < 64.0
+        && dh < 35.0
+        && dv_sq < 16.0)
+        .then_some(veh)
+}
+
+/// Moves a remote peer's vehicle without per-update teleport hitching: small errors are corrected
+/// through the vehicle's own velocity (peer velocity + gentle pull toward the target), and only
+/// large divergences are snapped.
+fn move_coop_vehicle_smooth(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    target_pos: [f32; 3],
+    target_heading_deg: f32,
+    peer_vel: [f32; 3],
+) -> bool {
+    if veh <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+        return false;
+    }
+    let Some((_, cur_fwd, _, cur_pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return false;
+    };
+    let err = [
+        target_pos[0] - cur_pos[0],
+        target_pos[1] - cur_pos[1],
+        target_pos[2] - cur_pos[2],
+    ];
+    let err_len = (err[0] * err[0] + err[1] * err[1] + err[2] * err[2]).sqrt();
+    let cur_h = (-cur_fwd[0]).atan2(cur_fwd[1]).to_degrees();
+    let mut dh = (cur_h - target_heading_deg).abs() % 360.0;
+    if dh > 180.0 {
+        dh = 360.0 - dh;
+    }
+    if err_len > 4.0 || dh > 6.0 {
+        let _ = move_coop_entity_smooth(
+            base,
+            rvas,
+            veh,
+            rvas.vehicle_pool,
+            target_pos,
+            target_heading_deg,
+        );
+    }
+    let pull = (4.0f32).min(8.0 / err_len.max(0.001));
+    let vel = if err_len > 4.0 {
+        peer_vel
+    } else {
+        [
+            peer_vel[0] + err[0] * pull,
+            peer_vel[1] + err[1] * pull,
+            peer_vel[2] + err[2] * pull,
+        ]
+    };
+    set_entity_velocity_native(base, rvas, veh, vel);
+    true
 }
 
 /// Moves a live remote Co-Op entity (`CPed*` or `CVehicle*`) smoothly with O(1) pool liveness check
@@ -36821,6 +37224,7 @@ fn spawn_coop_peer_ped(
     rvas: &RvaTable,
     local_ped: u64,
     requested_model_hash64: u64,
+    outfit_hash: u32,
     pos: [f32; 3],
     heading_deg: f32,
 ) -> u64 {
@@ -36838,6 +37242,14 @@ fn spawn_coop_peer_ped(
     } else {
         0x3F_FFFF
     };
+    // Stream in the partner's real model first; only if it never loads (~12 attempts, 1 per
+    // second) fall back to our own model so the partner is still visible.
+    if (mid & 0x3F_FFFF) != 0x3F_FFFF
+        && is_loaded(mid) == 0
+        && coop_stream_peer_model(base, rvas, requested_model_hash64, mid) < 12
+    {
+        return 0;
+    }
     if (mid & 0x3F_FFFF) == 0x3F_FFFF || is_loaded(mid) == 0 {
         let local_hash = read_entity_model_hash64(local_ped);
         let fallback_hash = if local_hash != 0 {
@@ -36887,7 +37299,7 @@ fn spawn_coop_peer_ped(
         unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
     add_world(new_ped, 0, 0, 0, 0, 0);
     if ped_has_metaped(base, rvas, new_ped) {
-        let _ = apply_metaped_outfit_for_ped(base, rvas, new_ped, 0);
+        let _ = apply_metaped_outfit_for_ped(base, rvas, new_ped, outfit_hash);
     }
     if rvas.fn_reset_entity_alpha != 0 {
         let reset_alpha: extern "system" fn(u64) =
@@ -36949,8 +37361,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     static CACHED_COOP_WPN: AtomicU32 = AtomicU32::new(0);
     static CACHED_COOP_HM: AtomicU32 = AtomicU32::new((12 << 8) | 0);
     static CACHED_COOP_WEATHER: AtomicI32 = AtomicI32::new(-1);
+    static CACHED_COOP_OUTFIT: AtomicU32 = AtomicU32::new(0);
     let refresh_slow_meta = tick % 15 == 0 || CACHED_COOP_PED_MODEL.load(Ordering::Relaxed) == 0;
     if refresh_slow_meta {
+        if let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) {
+            CACHED_COOP_OUTFIT.store(
+                read_active_ped_outfit_state(base, rvas, ent_id).1,
+                Ordering::Relaxed,
+            );
+        }
         let m = read_entity_model_hash64(ped);
         let eff_m = if m != 0 {
             m
@@ -37044,9 +37463,19 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         weather_id,
         hour,
         minute,
+        outfit_hash: CACHED_COOP_OUTFIT.load(Ordering::Relaxed),
+        shared_props: collect_coop_shared_props(base, rvas),
     };
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
     let local_veh = cur_veh.unwrap_or(0);
+    let claimed_props: Vec<u64> = actions
+        .peers
+        .iter()
+        .flat_map(|p| p.props.iter().map(|pr| pr.spawned_ptr))
+        .filter(|&ptr| ptr > 0x10000)
+        .collect();
+    // Prop jobs are stepped AFTER the peer loop (below) so a prop bound this tick is never
+    // re-requested from the stale `actions.peers` snapshot.
 
     // Drain any async standalone Co-Op vehicle creations returned from `coop_on_veh_spawned`!
     if HAS_COOP_SPAWNED_VEHS.swap(false, Ordering::AcqRel)
@@ -37127,6 +37556,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
 
     for peer in actions.peers {
+        step_coop_peer_props(base, rvas, &peer, tick);
         let mut p_ptr = peer.spawned_ped_ptr;
         let mut v_ptr = peer.spawned_veh_ptr;
         let mut v_model = peer.spawned_veh_model;
@@ -37160,15 +37590,19 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     rvas,
                     ped,
                     peer.ped_model,
+                    peer.outfit_hash,
                     spawn_pos,
                     spawn_hdg,
                 );
+                if p_ptr > 0x10000 {
+                    set_coop_peer_applied_outfit(peer.peer_id, peer.outfit_hash);
+                }
                 applied_wep = 0;
                 state_dirty = true;
             }
         }
+        // A proxy vehicle the local player is riding in (as a passenger) is still a live proxy.
         let v_live = v_ptr > 0x10000
-            && v_ptr != local_veh
             && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v_ptr);
         if !v_live && v_ptr > 0x10000 {
             v_ptr = 0;
@@ -37182,6 +37616,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             continue;
         }
 
+        // Re-dress the proxy when the partner changes outfits.
+        if peer.outfit_hash != 0
+            && tick % 15 == 0
+            && coop_peer_applied_outfit(peer.peer_id) != peer.outfit_hash
+            && ped_has_metaped(base, rvas, p_ptr)
+        {
+            let _ = apply_metaped_outfit_for_ped(base, rvas, p_ptr, peer.outfit_hash);
+            set_coop_peer_applied_outfit(peer.peer_id, peer.outfit_hash);
+        }
+
         // Sync remote peer held weapon cleanly on change only!
         if peer.weapon_hash != applied_wep && tick % 6 == 0 {
             applied_wep = sync_coop_peer_weapon(base, rvas, p_ptr, peer.weapon_hash);
@@ -37191,6 +37635,26 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if peer.in_vehicle {
             if coop_peer_is_animated(peer.peer_id) {
                 set_coop_peer_animated(peer.peer_id, false);
+            }
+            // If the partner is in the very vehicle we are in (e.g. they boarded our car's proxy), seat
+            // their proxy in it instead of spawning a duplicate copy.
+            let shared_local_veh = if v_live {
+                None
+            } else {
+                local_vehicle_shared_with_peer(
+                    (local_veh > 0x10000)
+                        .then_some((local_veh, veh_model, veh_pos, veh_heading_deg, vel)),
+                    peer.veh_model,
+                    peer.interp_veh_pos,
+                    peer.interp_veh_heading_deg,
+                    peer.vel,
+                )
+            };
+            if let Some(shared_veh) = shared_local_veh {
+                if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr) != Some(shared_veh) {
+                    let _ = seat_ped_in_any_passenger_seat(base, rvas, p_ptr, shared_veh);
+                }
+                continue;
             }
             if !v_live && peer.veh_model != 0 && tick % 60 == 0 {
                 let _ = request_coop_peer_vehicle_spawn(
@@ -37204,21 +37668,23 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 );
             }
             if v_live {
+                let proxy_seated = read_ped_vehicle_ptr(base, rvas, p_ptr) == Some(v_ptr);
                 // Ensure remote ped stays seated in their vehicle (check at 4 Hz), then move ONLY `v_ptr`!
-                if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr) != Some(v_ptr) {
+                if tick % 15 == 0 && !proxy_seated && v_ptr != local_veh {
                     let _ = warp_any_ped_into_vehicle(base, rvas, p_ptr, v_ptr, 0);
                 }
-                if tick % 6 == 0 {
-                    let _ = move_coop_entity_smooth(
+                // Never drag a vehicle the local player has taken over (proxy ejected from it).
+                if v_ptr != local_veh || proxy_seated {
+                    let _ = move_coop_vehicle_smooth(
                         base,
                         rvas,
                         v_ptr,
-                        rvas.vehicle_pool,
                         peer.interp_veh_pos,
                         peer.interp_veh_heading_deg,
+                        peer.vel,
                     );
                 }
-            } else if tick % 6 == 0 {
+            } else {
                 // Vehicle is still streaming/spawning — keep ped synced cleanly at peer's vehicle coords.
                 let _ = move_coop_entity_smooth(
                     base,
@@ -37239,58 +37705,25 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     clr(p_ptr);
                 }
             }
-            if tick % 6 == 0 {
-                let driven = coop_peer_is_animated(peer.peer_id);
-                let plan = if rvas.fn_task_follow_to_offset != 0
-                    && let Some((_, _, _, proxy_pos)) = trainer::read_entity_basis_and_pos(p_ptr, rvas)
-                    && let Some((lr, lf, _, lp)) = trainer::read_entity_basis_and_pos(ped, rvas)
-                {
-                    plan_coop_peer_locomotion(
-                        peer.vel,
-                        peer.interp_pos,
-                        proxy_pos,
-                        lr,
-                        lf,
-                        lp,
-                        driven,
-                    )
-                } else {
-                    None
-                };
-                if let Some(plan) = plan {
-                    if plan.snap {
-                        let _ = move_coop_entity_smooth(
-                            base,
-                            rvas,
-                            p_ptr,
-                            rvas.ped_pool,
-                            peer.interp_pos,
-                            peer.interp_heading_deg,
-                        );
-                    }
-                    // Real walk/run clips come from the engine's own follow-task locomotion;
-                    // the proxy is not teleported while it is task-driven.
-                    if issue_task_follow_offset_ex(
-                        base,
-                        rvas,
-                        p_ptr,
-                        ped,
-                        plan.offset,
-                        plan.move_blend_ratio,
-                        0.5,
-                    ) {
-                        set_coop_peer_animated(peer.peer_id, true);
-                    }
-                } else {
-                    if driven {
-                        if rvas.fn_clear_ped_tasks != 0 {
-                            let clr: extern "system" fn(u64) = unsafe {
-                                std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize)
-                            };
-                            clr(p_ptr);
-                        }
-                        set_coop_peer_animated(peer.peer_id, false);
-                    }
+            let driven = coop_peer_is_animated(peer.peer_id);
+            let plan = if rvas.fn_task_follow_to_offset != 0
+                && let Some((_, _, _, proxy_pos)) = trainer::read_entity_basis_and_pos(p_ptr, rvas)
+                && let Some((lr, lf, _, lp)) = trainer::read_entity_basis_and_pos(ped, rvas)
+            {
+                plan_coop_peer_locomotion(
+                    peer.vel,
+                    peer.interp_pos,
+                    proxy_pos,
+                    lr,
+                    lf,
+                    lp,
+                    driven,
+                )
+            } else {
+                None
+            };
+            if let Some(plan) = plan {
+                if plan.snap {
                     let _ = move_coop_entity_smooth(
                         base,
                         rvas,
@@ -37300,9 +37733,43 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         peer.interp_heading_deg,
                     );
                 }
+                // Real walk/run clips come from the engine's own follow-task locomotion; the proxy
+                // is not teleported while it is task-driven. The goal is refreshed at 10 Hz.
+                if (!driven || tick % 6 == 0 || plan.snap)
+                    && issue_task_follow_offset_ex(
+                        base,
+                        rvas,
+                        p_ptr,
+                        ped,
+                        plan.offset,
+                        plan.move_blend_ratio,
+                        0.5,
+                    )
+                {
+                    set_coop_peer_animated(peer.peer_id, true);
+                }
+            } else {
+                if driven {
+                    if rvas.fn_clear_ped_tasks != 0 {
+                        let clr: extern "system" fn(u64) = unsafe {
+                            std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize)
+                        };
+                        clr(p_ptr);
+                    }
+                    set_coop_peer_animated(peer.peer_id, false);
+                }
+                let _ = move_coop_entity_smooth(
+                    base,
+                    rvas,
+                    p_ptr,
+                    rvas.ped_pool,
+                    peer.interp_pos,
+                    peer.interp_heading_deg,
+                );
             }
         }
     }
+    step_coop_prop_jobs(base, rvas, &claimed_props);
 }
 
 // ---------------------------------------------------------------------------
@@ -39765,6 +40232,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coop_shared_vehicle_detection_requires_same_model_pose_and_velocity() {
+        let model = 0xAABB_u64;
+        let local = |pos: [f32; 3], hdg: f32, vel: [f32; 3]| Some((0x20000_u64, model, pos, hdg, vel));
+        let peer_pos = [100.0, 50.0, 10.0];
+
+        // Same car (partner boarded our car's proxy): same pose & velocity -> shared, no duplicate.
+        assert_eq!(
+            local_vehicle_shared_with_peer(local([102.0, 50.0, 10.0], 90.0, [12.0, 0.0, 0.0]), model, peer_pos, 95.0, [12.5, 0.0, 0.0]),
+            Some(0x20000)
+        );
+        // Not in a vehicle, or a different model -> never shared.
+        assert_eq!(local_vehicle_shared_with_peer(None, model, peer_pos, 90.0, [0.0; 3]), None);
+        assert_eq!(
+            local_vehicle_shared_with_peer(local(peer_pos, 90.0, [0.0; 3]), model + 1, peer_pos, 90.0, [0.0; 3]),
+            None
+        );
+        // A same-model car driving alongside (too far / other heading / other speed) stays separate.
+        assert_eq!(local_vehicle_shared_with_peer(local([112.0, 50.0, 10.0], 90.0, [0.0; 3]), model, peer_pos, 90.0, [0.0; 3]), None);
+        assert_eq!(local_vehicle_shared_with_peer(local(peer_pos, 270.0, [0.0; 3]), model, peer_pos, 90.0, [0.0; 3]), None);
+        assert_eq!(
+            local_vehicle_shared_with_peer(local(peer_pos, 90.0, [20.0, 0.0, 0.0]), model, peer_pos, 90.0, [5.0, 0.0, 0.0]),
+            None
+        );
+    }
+
+    #[test]
     fn coop_peer_locomotion_plan_speed_classes_hysteresis_and_local_frame() {
         let right = [1.0, 0.0, 0.0];
         let fwd = [0.0, 1.0, 0.0];
@@ -39790,7 +40283,7 @@ mod tests {
         assert!(!walk.snap);
 
         // The goal leads the peer along its velocity, expressed in the leader's local frame.
-        assert!((walk.offset[0] - 11.5).abs() < 1e-3 && walk.offset[1].abs() < 1e-3);
+        assert!((walk.offset[0] - 12.0).abs() < 1e-3 && walk.offset[1].abs() < 1e-3);
 
         // A lagging proxy gets a speed bump; a far-away proxy is snapped first.
         assert_eq!(plan([1.8, 0.0, 0.0], [7.0, 0.0, 0.0], false).unwrap().move_blend_ratio, 2.0);

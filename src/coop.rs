@@ -3,7 +3,7 @@
 //! - **Zero external dependencies:** uses only `std::net::UdpSocket` (dual-stack `[::]:7788` with
 //!   automatic IPv4 `0.0.0.0:7788` fallback, zero Hamachi / Radmin VPN required over IPv6!).
 //! - **0.00 ms idle overhead** & zero sockets open when disabled (single relaxed `AtomicBool` gate).
-//! - **Capped strictly at 8 remote peers**, 20 Hz compact 96-byte `MYCP` packets, smooth
+//! - **Capped strictly at 8 remote peers**, 20 Hz compact 104-byte `MYCP` packets, smooth
 //!   dead-reckoning interpolation, 5-second auto-timeout, 3D camera nametag projection, and a real
 //!   `[::1]` IPv6 loopback test peer so single-PC verification exercises real UDP IPv6 packets end-to-end.
 
@@ -23,13 +23,19 @@ pub const LAN_BEACON_SIZE: usize = 48;
 /// Dedicated UDP broadcast port for 1-click same-Wi-Fi LAN discovery.
 pub const LAN_BEACON_PORT: u16 = 27016;
 /// Hard per-tick non-blocking UDP drain cap (`<= 8` packets/tick -> `< 0.05 ms` CPU!).
-pub const MAX_UDP_DRAIN_PER_TICK: usize = 8;
+pub const MAX_UDP_DRAIN_PER_TICK: usize = 16;
 /// Minimum interval between 3D nametag overlay redraws (`100 ms` = `<= 10 Hz`!).
 const NAMETAG_REDRAW_INTERVAL_MS: u64 = 100;
-/// Protocol revision `1`.
-pub const COOP_PROTO_VER: u8 = 1;
-/// Exact wire packet byte size (`96` bytes).
-pub const COOP_PACKET_SIZE: usize = 96;
+/// Protocol revision `2` (adds the synced outfit hash and `PKT_ENTITY` prop packets).
+pub const COOP_PROTO_VER: u8 = 2;
+/// Exact wire packet byte size (`104` bytes).
+pub const COOP_PACKET_SIZE: usize = 104;
+/// Maximum props one peer shares / one remote peer may have mirrored locally.
+pub const MAX_SHARED_PROPS: usize = 32;
+/// Prop packets transmitted per network tick (round-robin over the shared props).
+const PROP_PKTS_PER_TICK: usize = 3;
+/// Remote props not refreshed within this window are treated as deleted.
+const PROP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Maximum simultaneous remote peers tracked (memory & perf cap).
 pub const MAX_COOP_PEERS: usize = 8;
 /// Default UDP port for IPv6 / IPv4 P2P Co-Op lobbies.
@@ -38,6 +44,8 @@ pub const DEFAULT_COOP_PORT: u16 = 7788;
 pub const PKT_HELLO: u8 = 1;
 pub const PKT_STATE: u8 = 2;
 pub const PKT_BYE: u8 = 3;
+/// Shared prop upsert / remove packet (see [`EntityPacket`]).
+pub const PKT_ENTITY: u8 = 4;
 
 pub const FLAG_IN_VEHICLE: u16 = 1 << 0;
 pub const FLAG_IS_HOST: u16 = 1 << 1;
@@ -48,7 +56,7 @@ pub const COOP_MODE_OFF: u8 = 0;
 pub const COOP_MODE_HOST: u8 = 1;
 pub const COOP_MODE_CLIENT: u8 = 2;
 
-/// Compact 96-byte binary UDP packet exchanged at 20 Hz between Co-Op peers.
+/// Compact 104-byte binary UDP packet exchanged at 20 Hz between Co-Op peers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoopPacket {
     pub kind: u8,
@@ -67,6 +75,7 @@ pub struct CoopPacket {
     pub hour: u8,
     pub minute: u8,
     pub seq: u16,
+    pub outfit_hash: u32,
 }
 
 impl Default for CoopPacket {
@@ -88,12 +97,13 @@ impl Default for CoopPacket {
             hour: 12,
             minute: 0,
             seq: 0,
+            outfit_hash: 0,
         }
     }
 }
 
 impl CoopPacket {
-    /// Encodes this packet into a compact 96-byte little-endian binary buffer.
+    /// Encodes this packet into a compact 104-byte little-endian binary buffer.
     pub fn encode(&self) -> [u8; COOP_PACKET_SIZE] {
         let mut buf = [0u8; COOP_PACKET_SIZE];
         buf[0..4].copy_from_slice(&COOP_MAGIC);
@@ -120,10 +130,11 @@ impl CoopPacket {
         buf[92] = self.hour;
         buf[93] = self.minute;
         buf[94..96].copy_from_slice(&self.seq.to_le_bytes());
+        buf[96..100].copy_from_slice(&self.outfit_hash.to_le_bytes());
         buf
     }
 
-    /// Decodes a 96-byte binary `MYCP` UDP datagram, rejecting invalid magic/version/NaN coordinates.
+    /// Decodes a 104-byte binary `MYCP` UDP datagram, rejecting invalid magic/version/NaN coordinates.
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() < COOP_PACKET_SIZE {
             return None;
@@ -186,6 +197,71 @@ impl CoopPacket {
             hour: buf[92].min(23),
             minute: buf[93].min(59),
             seq: rd_u16(94),
+            outfit_hash: rd_u32(96),
+        })
+    }
+}
+
+/// A prop the local player spawned that is mirrored to every peer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SharedProp {
+    pub net_id: u32,
+    pub hash64: u64,
+    pub pos: [f32; 3],
+    pub heading_deg: f32,
+}
+
+/// `PKT_ENTITY` datagram: upserts or removes one shared prop (same 104-byte frame as `MYCP` state).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityPacket {
+    pub peer_id: u32,
+    pub remove: bool,
+    pub prop: SharedProp,
+}
+
+impl EntityPacket {
+    pub fn encode(&self) -> [u8; COOP_PACKET_SIZE] {
+        let mut buf = [0u8; COOP_PACKET_SIZE];
+        buf[0..4].copy_from_slice(&COOP_MAGIC);
+        buf[4] = COOP_PROTO_VER;
+        buf[5] = PKT_ENTITY;
+        buf[6] = u8::from(self.remove);
+        buf[8..12].copy_from_slice(&self.peer_id.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.prop.net_id.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.prop.hash64.to_le_bytes());
+        for i in 0..3 {
+            buf[24 + i * 4..28 + i * 4].copy_from_slice(&self.prop.pos[i].to_le_bytes());
+        }
+        buf[36..40].copy_from_slice(&self.prop.heading_deg.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < COOP_PACKET_SIZE
+            || buf[0..4] != COOP_MAGIC
+            || buf[4] != COOP_PROTO_VER
+            || buf[5] != PKT_ENTITY
+        {
+            return None;
+        }
+        let rd_u32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let rd_f32 = |o: usize| f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let mut hash = [0u8; 8];
+        hash.copy_from_slice(&buf[16..24]);
+        let pos = [rd_f32(24), rd_f32(28), rd_f32(32)];
+        let heading_deg = rd_f32(36);
+        if !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) || !heading_deg.is_finite() {
+            return None;
+        }
+        Some(Self {
+            peer_id: rd_u32(8),
+            remove: buf[6] != 0,
+            prop: SharedProp {
+                net_id: rd_u32(12),
+                hash64: u64::from_le_bytes(hash),
+                pos,
+                heading_deg,
+            },
         })
     }
 }
@@ -205,6 +281,18 @@ pub struct LocalCoopFrame {
     pub weather_id: i32,
     pub hour: u8,
     pub minute: u8,
+    pub outfit_hash: u32,
+    pub shared_props: Vec<SharedProp>,
+}
+
+/// A prop mirrored from a remote peer, with the local `CObject*` once it has been created.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemotePropState {
+    pub net_id: u32,
+    pub hash64: u64,
+    pub pos: [f32; 3],
+    pub heading_deg: f32,
+    pub spawned_ptr: u64,
 }
 
 /// Interpolated pose & entity binding instruction emitted to `hook.rs` each simulation tick.
@@ -213,6 +301,8 @@ pub struct RemotePeerRenderState {
     pub peer_id: u32,
     pub name: String,
     pub ped_model: u64,
+    pub outfit_hash: u32,
+    pub props: Vec<RemotePropState>,
     pub interp_pos: [f32; 3],
     pub interp_heading_deg: f32,
     pub vel: [f32; 3],
@@ -276,11 +366,18 @@ pub struct CoopStatus {
     pub empty_world: bool,
 }
 
+struct RemoteProp {
+    state: RemotePropState,
+    last_rx: Instant,
+}
+
 struct RemotePeer {
     peer_id: u32,
     addr: SocketAddr,
     name: String,
     ped_model: u64,
+    outfit_hash: u32,
+    props: Vec<RemoteProp>,
     last_pos: [f32; 3],
     last_vel: [f32; 3],
     last_heading_deg: f32,
@@ -353,6 +450,9 @@ struct CoopRuntime {
     last_world_sync_hour_min: (u8, u8),
     last_world_sync_weather: i32,
     loopback: Option<LoopbackHandle>,
+    prop_cursor: usize,
+    last_prop_ids: Vec<u32>,
+    pending_removes: Vec<(u32, u8)>,
 }
 
 impl CoopRuntime {
@@ -380,6 +480,9 @@ impl CoopRuntime {
             last_world_sync_hour_min: (255, 255),
             last_world_sync_weather: -999,
             loopback: None,
+            prop_cursor: 0,
+            last_prop_ids: Vec::new(),
+            pending_removes: Vec::new(),
         }
     }
 }
@@ -1094,7 +1197,16 @@ pub fn leave_lobby() -> Vec<u64> {
         if peer.spawned_veh_ptr > 0x10000 {
             to_despawn.push(peer.spawned_veh_ptr);
         }
+        to_despawn.extend(
+            peer.props
+                .iter()
+                .filter(|p| p.state.spawned_ptr > 0x10000)
+                .map(|p| p.state.spawned_ptr),
+        );
     }
+    rt.prop_cursor = 0;
+    rt.last_prop_ids.clear();
+    rt.pending_removes.clear();
     rt.mode = COOP_MODE_OFF;
     rt.host_addr = None;
     rt.bind_display.clear();
@@ -1261,6 +1373,20 @@ pub fn set_peer_synced_state(
         peer.spawned_veh_model = if veh_ptr > 0x10000 { veh_model } else { 0 };
         peer.applied_weapon_hash = if ped_ptr > 0x10000 { applied_weapon_hash } else { 0 };
     }
+}
+
+/// Binds the locally created `CObject*` (`0` clears it) onto a mirrored remote prop. Returns
+/// `false` when the peer or prop no longer exists, so the caller can destroy the orphan object.
+pub fn set_peer_prop_ptr(peer_id: u32, net_id: u32, ptr: u64) -> bool {
+    let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == peer_id) else {
+        return false;
+    };
+    let Some(prop) = peer.props.iter_mut().find(|p| p.state.net_id == net_id) else {
+        return false;
+    };
+    prop.state.spawned_ptr = ptr;
+    true
 }
 
 /// Smooth shortest-arc heading interpolation in degrees (`[0, 360)`), eliminating `359° <-> 1°` wrap snaps.
@@ -1456,6 +1582,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     // 1. Drain up to `MAX_UDP_DRAIN_PER_TICK` (`8`) inbound non-blocking UDP datagrams across
     //    both IPv6 and paired LAN IPv4 sockets (strict `< 0.05 ms` CPU cap!).
     let mut recv_pkts: Vec<(SocketAddr, CoopPacket)> = Vec::new();
+    let mut recv_props: Vec<(SocketAddr, EntityPacket)> = Vec::new();
     let mut drained = 0usize;
     let mut buf = [0u8; 256];
     for sock_opt in [&rt.socket, &rt.ipv4_socket] {
@@ -1472,6 +1599,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     {
                         COOP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
                         recv_pkts.push((src, pkt));
+                    } else if let Some(ep) = EntityPacket::decode(&buf[..n])
+                        && ep.peer_id != 0
+                        && ep.peer_id != rt.local_peer_id
+                    {
+                        recv_props.push((src, ep));
                     }
                 }
                 _ => break,
@@ -1511,6 +1643,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 if dead.spawned_veh_ptr > 0x10000 {
                     actions.despawn_entities.push(dead.spawned_veh_ptr);
                 }
+                actions.despawn_entities.extend(
+                    dead.props
+                        .iter()
+                        .filter(|p| p.state.spawned_ptr > 0x10000)
+                        .map(|p| p.state.spawned_ptr),
+                );
             }
             continue;
         }
@@ -1555,6 +1693,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             peer.addr = src;
             peer.name = pkt.name;
             peer.ped_model = pkt.ped_model;
+            peer.outfit_hash = pkt.outfit_hash;
             peer.last_pos = pkt.pos;
             peer.last_vel = pkt.vel;
             peer.last_heading_deg = pkt.heading_deg;
@@ -1574,6 +1713,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 addr: src,
                 name: pkt.name,
                 ped_model: pkt.ped_model,
+                outfit_hash: pkt.outfit_hash,
+                props: Vec::new(),
                 last_pos: pkt.pos,
                 last_vel: pkt.vel,
                 last_heading_deg: pkt.heading_deg,
@@ -1595,7 +1736,57 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         }
     }
 
-    // 2. Evict timed-out peers (> 5.0s silent).
+    // 1b. Apply inbound shared-prop upserts/removes (host relays them to every other peer).
+    for (_src, ep) in recv_props {
+        if rt.mode == COOP_MODE_HOST {
+            let encoded = ep.encode();
+            for other in &rt.peers {
+                if other.peer_id != ep.peer_id {
+                    let _ = send_pkt(&rt, &encoded, other.addr);
+                }
+            }
+        }
+        let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == ep.peer_id) else {
+            continue;
+        };
+        let existing = peer
+            .props
+            .iter()
+            .position(|p| p.state.net_id == ep.prop.net_id);
+        if ep.remove {
+            if let Some(idx) = existing {
+                let gone = peer.props.remove(idx);
+                if gone.state.spawned_ptr > 0x10000 {
+                    actions.despawn_entities.push(gone.state.spawned_ptr);
+                }
+            }
+            continue;
+        }
+        if let Some(idx) = existing {
+            let cur = &mut peer.props[idx];
+            if cur.state.hash64 != ep.prop.hash64 && cur.state.spawned_ptr > 0x10000 {
+                actions.despawn_entities.push(cur.state.spawned_ptr);
+                cur.state.spawned_ptr = 0;
+            }
+            cur.state.hash64 = ep.prop.hash64;
+            cur.state.pos = ep.prop.pos;
+            cur.state.heading_deg = ep.prop.heading_deg;
+            cur.last_rx = now;
+        } else if peer.props.len() < MAX_SHARED_PROPS {
+            peer.props.push(RemoteProp {
+                state: RemotePropState {
+                    net_id: ep.prop.net_id,
+                    hash64: ep.prop.hash64,
+                    pos: ep.prop.pos,
+                    heading_deg: ep.prop.heading_deg,
+                    spawned_ptr: 0,
+                },
+                last_rx: now,
+            });
+        }
+    }
+
+    // 2. Evict timed-out peers (> 5.0s silent) and stale remote props.
     let mut i = 0;
     while i < rt.peers.len() {
         if now.duration_since(rt.peers[i].last_rx) > Duration::from_secs(5) {
@@ -1606,7 +1797,21 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             if dead.spawned_veh_ptr > 0x10000 {
                 actions.despawn_entities.push(dead.spawned_veh_ptr);
             }
+            actions.despawn_entities.extend(
+                dead.props
+                    .iter()
+                    .filter(|p| p.state.spawned_ptr > 0x10000)
+                    .map(|p| p.state.spawned_ptr),
+            );
         } else {
+            let peer = &mut rt.peers[i];
+            peer.props.retain(|p| {
+                let alive = now.duration_since(p.last_rx) <= PROP_TIMEOUT;
+                if !alive && p.state.spawned_ptr > 0x10000 {
+                    actions.despawn_entities.push(p.state.spawned_ptr);
+                }
+                alive
+            });
             i += 1;
         }
     }
@@ -1645,6 +1850,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             hour: local.hour,
             minute: local.minute,
             seq: rt.seq,
+            outfit_hash: local.outfit_hash,
         }
         .encode();
         if rt.mode == COOP_MODE_CLIENT {
@@ -1666,6 +1872,69 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
             if sent_any && rt.last_tx_probe.is_none() {
                 rt.last_tx_probe = Some(now);
+            }
+        }
+
+        // 3a. Share locally spawned props: removals first (sent 3x for UDP loss), then a
+        //     round-robin slice of upserts so every prop is refreshed well inside `PROP_TIMEOUT`.
+        let mut dsts: Vec<SocketAddr> = Vec::new();
+        if rt.mode == COOP_MODE_CLIENT {
+            dsts.extend(rt.host_addr);
+        } else if rt.mode == COOP_MODE_HOST {
+            dsts.extend(rt.peers.iter().map(|p| p.addr));
+        }
+        let shared: Vec<SharedProp> = local
+            .shared_props
+            .iter()
+            .copied()
+            .take(MAX_SHARED_PROPS)
+            .collect();
+        let gone: Vec<u32> = rt
+            .last_prop_ids
+            .iter()
+            .copied()
+            .filter(|id| !shared.iter().any(|p| p.net_id == *id))
+            .collect();
+        for id in gone {
+            if !rt.pending_removes.iter().any(|(rid, _)| *rid == id) {
+                rt.pending_removes.push((id, 3));
+            }
+        }
+        rt.last_prop_ids = shared.iter().map(|p| p.net_id).collect();
+        let local_id = rt.local_peer_id;
+        let mut removes = std::mem::take(&mut rt.pending_removes);
+        for (id, left) in &mut removes {
+            let bytes = EntityPacket {
+                peer_id: local_id,
+                remove: true,
+                prop: SharedProp {
+                    net_id: *id,
+                    hash64: 0,
+                    pos: [0.0; 3],
+                    heading_deg: 0.0,
+                },
+            }
+            .encode();
+            for &dst in &dsts {
+                let _ = send_pkt(&rt, &bytes, dst);
+            }
+            *left -= 1;
+        }
+        removes.retain(|(_, left)| *left > 0);
+        rt.pending_removes = removes;
+        if !shared.is_empty() && !dsts.is_empty() {
+            for _ in 0..PROP_PKTS_PER_TICK.min(shared.len()) {
+                let prop = shared[rt.prop_cursor % shared.len()];
+                rt.prop_cursor = rt.prop_cursor.wrapping_add(1);
+                let bytes = EntityPacket {
+                    peer_id: local_id,
+                    remove: false,
+                    prop,
+                }
+                .encode();
+                for &dst in &dsts {
+                    let _ = send_pkt(&rt, &bytes, dst);
+                }
             }
         }
     }
@@ -1738,6 +2007,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             peer_id: peer.peer_id,
             name: peer.name.clone(),
             ped_model: peer.ped_model,
+            outfit_hash: peer.outfit_hash,
+            props: peer.props.iter().map(|p| p.state).collect(),
             interp_pos: peer.interp_pos,
             interp_heading_deg: peer.interp_heading_deg,
             vel: peer.last_vel,
@@ -1775,7 +2046,7 @@ mod tests {
         let _ = leave_lobby();
         assert!(!is_active());
 
-        // 1. Compact 96-byte `MYCP` binary packet encode/decode roundtrip + corruption guard.
+        // 1. Compact 104-byte `MYCP` binary packet encode/decode roundtrip + corruption guard.
         let pkt = CoopPacket {
             kind: PKT_STATE,
             flags: FLAG_IN_VEHICLE | FLAG_IS_HOST | FLAG_SYNC_WORLD,
@@ -1793,6 +2064,7 @@ mod tests {
             hour: 19,
             minute: 42,
             seq: 77,
+            outfit_hash: 0xCAFE_F00D,
         };
         let raw = pkt.encode();
         assert_eq!(raw.len(), COOP_PACKET_SIZE);
@@ -1801,6 +2073,28 @@ mod tests {
         let mut bad = raw;
         bad[0] = b'X';
         assert!(CoopPacket::decode(&bad).is_none());
+
+        // 1b. Shared-prop `PKT_ENTITY` roundtrip; state/entity decoders never accept each other's frames.
+        let ep = EntityPacket {
+            peer_id: 0xABCD_0001,
+            remove: false,
+            prop: SharedProp {
+                net_id: 42,
+                hash64: 0x0123_4567_89AB_CDEF,
+                pos: [10.5, -20.25, 3.0],
+                heading_deg: 91.5,
+            },
+        };
+        let ep_raw = ep.encode();
+        assert_eq!(ep_raw.len(), COOP_PACKET_SIZE);
+        assert_eq!(EntityPacket::decode(&ep_raw), Some(ep));
+        assert!(CoopPacket::decode(&ep_raw).is_none());
+        assert!(EntityPacket::decode(&raw).is_none());
+        let removed = EntityPacket { remove: true, ..ep };
+        assert!(EntityPacket::decode(&removed.encode()).is_some_and(|d| d.remove));
+        let mut nan = ep_raw;
+        nan[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(EntityPacket::decode(&nan).is_none());
 
         // 2. Pure 3D -> 2D world_to_screen projection (center ahead -> screen center; behind -> None).
         let center = world_to_screen(
@@ -1871,7 +2165,7 @@ mod tests {
         let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = leave_lobby();
         stop_lan_discovery();
-        assert_eq!(MAX_UDP_DRAIN_PER_TICK, 8);
+        assert_eq!(MAX_UDP_DRAIN_PER_TICK, 16);
 
         // 1. Smart join address normalizer (IPv4, bare IPv6, bracketed IPv6, quotes, default port).
         assert_eq!(normalize_join_addr("192.168.1.42", 27015).unwrap(), "192.168.1.42:27015");

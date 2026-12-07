@@ -2,6 +2,15 @@
 
 All notable updates to **Menyoo DX12** (`dxgi.dll` universal DirectX 12 overlay + cleanroom trainer).
 
+## Unreleased — Co-Op partner visibility, locomotion, props & vehicle fixes
+
+- **Co-Op (`src/coop.rs`, `src/hook.rs`) — `MYCP` protocol v2 / 104-byte packets** *(both players must run the same build)*:
+  - The partner's body is now registered with the world and dressed (no more invisible proxy), and moving on-foot partners play real walk/run/sprint animation via an engine follow-task aimed ahead of their predicted position.
+  - The partner's real character model is streamed in (no more falling back to your own model) and their active outfit hash is synced.
+  - Props placed with the Object Spooner are mirrored to every peer (`PKT_ENTITY`, up to 32 free-standing props per player, removed again on delete / disconnect). Spawned vehicles and NPCs are not mirrored yet.
+  - Sitting in the same vehicle no longer spawns a duplicate copy of it.
+  - Smoother partner motion: poses apply at 20 Hz and partner vehicles carry their velocity between updates instead of being teleported at 10 Hz.
+
 ## v3.1.8 — True Zero-Explosion Crosshair-Lock Aimbot & Real-Shot Triggerbot, Focus-Only Focus, Save-Persisted Cardio/Strength/Focus, Critical DX12 GPU & Upscaler Chaining Fixes & Full-Codebase Bug Sweep
 
 ### Full-Stack Bug Crusher Wave (Schema v38 — `1,050` Active RVAs, `211` Curated LSC Categories, `15,969` Catalog Entries)
