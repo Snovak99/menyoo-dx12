@@ -36735,6 +36735,7 @@ fn spawn_coop_peer_ped(
     if rvas.fn_ped_params_ctor == 0
         || rvas.fn_create_ped_direct == 0
         || rvas.fn_is_model_loaded_by_id == 0
+        || rvas.fn_add_ped_to_world == 0
     {
         return 0;
     }
@@ -36789,6 +36790,12 @@ fn spawn_coop_peer_ped(
         let rand_var: extern "system" fn(u64, u32, u32) =
             unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
         rand_var(new_ped, 0, 0);
+    }
+    let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
+    add_world(new_ped, 0, 0, 0, 0, 0);
+    if ped_has_metaped(base, rvas, new_ped) {
+        let _ = apply_metaped_outfit_for_ped(base, rvas, new_ped, 0);
     }
     if rvas.fn_reset_entity_alpha != 0 {
         let reset_alpha: extern "system" fn(u64) =
