@@ -16896,6 +16896,18 @@ fn issue_task_follow_offset(
     leader: u64,
     offset: [f32; 3],
 ) -> bool {
+    issue_task_follow_offset_ex(base, rvas, ped, leader, offset, 2.5, 2.2)
+}
+
+fn issue_task_follow_offset_ex(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    leader: u64,
+    offset: [f32; 3],
+    move_blend_ratio: f32,
+    stop_range: f32,
+) -> bool {
     if rvas.fn_task_follow_to_offset == 0
         || ped < 0x10000
         || leader < 0x10000
@@ -16923,7 +16935,7 @@ fn issue_task_follow_offset(
         u8,
         u8,
     ) = unsafe { std::mem::transmute((base + rvas.fn_task_follow_to_offset) as usize) };
-    task_follow(&ped_h, &ldr_h, &off_v, 2.5, -1, 2.2, 1, 0);
+    task_follow(&ped_h, &ldr_h, &off_v, move_blend_ratio, -1, stop_range, 1, 0);
     true
 }
 
@@ -36494,6 +36506,9 @@ fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
     if let Ok(mut p) = COOP_PREV_LOCAL_POS.lock() {
         *p = None;
     }
+    if let Ok(mut v) = COOP_PEERS_ANIMATED.lock() {
+        v.clear();
+    }
     let mut to_despawn = crate::coop::leave_lobby();
     for veh_ptr in unconsumed_vehs {
         if veh_ptr > 0x10000 && !to_despawn.contains(&veh_ptr) {
@@ -36609,6 +36624,83 @@ fn request_coop_peer_vehicle_spawn(
         }
     }
     true
+}
+
+/// Peer ids whose proxy ped is currently locomotion-driven by a follow task (not teleported).
+static COOP_PEERS_ANIMATED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn coop_peer_is_animated(peer_id: u32) -> bool {
+    COOP_PEERS_ANIMATED
+        .try_lock()
+        .is_ok_and(|v| v.contains(&peer_id))
+}
+
+fn set_coop_peer_animated(peer_id: u32, on: bool) {
+    if let Ok(mut v) = COOP_PEERS_ANIMATED.try_lock() {
+        let present = v.contains(&peer_id);
+        if on && !present {
+            v.push(peer_id);
+        } else if !on && present {
+            v.retain(|&id| id != peer_id);
+        }
+    }
+}
+
+/// Follow-task plan for an on-foot peer proxy: goal offset in the leader's local
+/// (right, forward, up) frame, move-blend ratio (1 walk / 2 run / 3 sprint) and whether the
+/// proxy has drifted too far and must be snapped back first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CoopLocomotionPlan {
+    offset: [f32; 3],
+    move_blend_ratio: f32,
+    snap: bool,
+}
+
+/// Plans real walk/run locomotion for a moving remote peer by aiming a follow task a little
+/// ahead of their dead-reckoned position. Returns `None` when the peer is (nearly) stationary,
+/// with hysteresis so the proxy does not flicker between teleported and task-driven states.
+fn plan_coop_peer_locomotion(
+    peer_vel: [f32; 3],
+    target_pos: [f32; 3],
+    proxy_pos: [f32; 3],
+    leader_right: [f32; 3],
+    leader_fwd: [f32; 3],
+    leader_pos: [f32; 3],
+    was_driven: bool,
+) -> Option<CoopLocomotionPlan> {
+    let speed = peer_vel[0].hypot(peer_vel[1]);
+    let min_speed = if was_driven { 0.4 } else { 0.8 };
+    if speed < min_speed {
+        return None;
+    }
+    let lead = (speed * 0.6).clamp(1.5, 4.0);
+    let goal = [
+        target_pos[0] + peer_vel[0] / speed * lead,
+        target_pos[1] + peer_vel[1] / speed * lead,
+        target_pos[2],
+    ];
+    let d = [
+        goal[0] - leader_pos[0],
+        goal[1] - leader_pos[1],
+        goal[2] - leader_pos[2],
+    ];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let lag = (proxy_pos[0] - target_pos[0]).hypot(proxy_pos[1] - target_pos[1]);
+    let mut mbr = if speed < 2.6 {
+        1.0
+    } else if speed < 5.2 {
+        2.0
+    } else {
+        3.0
+    };
+    if lag > 2.5 {
+        mbr = (mbr + 1.0_f32).min(3.0);
+    }
+    Some(CoopLocomotionPlan {
+        offset: [dot(d, leader_right), dot(d, leader_fwd), d[2]],
+        move_blend_ratio: mbr,
+        snap: lag > 6.0,
+    })
 }
 
 /// Moves a live remote Co-Op entity (`CPed*` or `CVehicle*`) smoothly with O(1) pool liveness check
@@ -37097,6 +37189,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
 
         if peer.in_vehicle {
+            if coop_peer_is_animated(peer.peer_id) {
+                set_coop_peer_animated(peer.peer_id, false);
+            }
             if !v_live && peer.veh_model != 0 && tick % 60 == 0 {
                 let _ = request_coop_peer_vehicle_spawn(
                     base,
@@ -37145,14 +37240,66 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
             }
             if tick % 6 == 0 {
-                let _ = move_coop_entity_smooth(
-                    base,
-                    rvas,
-                    p_ptr,
-                    rvas.ped_pool,
-                    peer.interp_pos,
-                    peer.interp_heading_deg,
-                );
+                let driven = coop_peer_is_animated(peer.peer_id);
+                let plan = if rvas.fn_task_follow_to_offset != 0
+                    && let Some((_, _, _, proxy_pos)) = trainer::read_entity_basis_and_pos(p_ptr, rvas)
+                    && let Some((lr, lf, _, lp)) = trainer::read_entity_basis_and_pos(ped, rvas)
+                {
+                    plan_coop_peer_locomotion(
+                        peer.vel,
+                        peer.interp_pos,
+                        proxy_pos,
+                        lr,
+                        lf,
+                        lp,
+                        driven,
+                    )
+                } else {
+                    None
+                };
+                if let Some(plan) = plan {
+                    if plan.snap {
+                        let _ = move_coop_entity_smooth(
+                            base,
+                            rvas,
+                            p_ptr,
+                            rvas.ped_pool,
+                            peer.interp_pos,
+                            peer.interp_heading_deg,
+                        );
+                    }
+                    // Real walk/run clips come from the engine's own follow-task locomotion;
+                    // the proxy is not teleported while it is task-driven.
+                    if issue_task_follow_offset_ex(
+                        base,
+                        rvas,
+                        p_ptr,
+                        ped,
+                        plan.offset,
+                        plan.move_blend_ratio,
+                        0.5,
+                    ) {
+                        set_coop_peer_animated(peer.peer_id, true);
+                    }
+                } else {
+                    if driven {
+                        if rvas.fn_clear_ped_tasks != 0 {
+                            let clr: extern "system" fn(u64) = unsafe {
+                                std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize)
+                            };
+                            clr(p_ptr);
+                        }
+                        set_coop_peer_animated(peer.peer_id, false);
+                    }
+                    let _ = move_coop_entity_smooth(
+                        base,
+                        rvas,
+                        p_ptr,
+                        rvas.ped_pool,
+                        peer.interp_pos,
+                        peer.interp_heading_deg,
+                    );
+                }
             }
         }
     }
@@ -39616,6 +39763,39 @@ fn step_appearance_swap(base: u64, rvas: &RvaTable) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coop_peer_locomotion_plan_speed_classes_hysteresis_and_local_frame() {
+        let right = [1.0, 0.0, 0.0];
+        let fwd = [0.0, 1.0, 0.0];
+        let origin = [0.0; 3];
+        let plan = |vel: [f32; 3], proxy: [f32; 3], driven: bool| {
+            plan_coop_peer_locomotion(vel, [10.0, 0.0, 0.0], proxy, right, fwd, origin, driven)
+        };
+
+        // Idle peers are teleported (no plan); hysteresis keeps a slow-moving proxy driven.
+        assert!(plan([0.3, 0.0, 0.0], [10.0, 0.0, 0.0], false).is_none());
+        assert!(plan([0.6, 0.0, 0.0], [10.0, 0.0, 0.0], false).is_none());
+        assert!(plan([0.6, 0.0, 0.0], [10.0, 0.0, 0.0], true).is_some());
+        assert!(plan([0.3, 0.0, 0.0], [10.0, 0.0, 0.0], true).is_none());
+
+        // Walk / run / sprint speed classes map to move-blend ratios 1 / 2 / 3.
+        let walk = plan([1.8, 0.0, 0.0], [10.0, 0.0, 0.0], false).unwrap();
+        let run = plan([4.0, 0.0, 0.0], [10.0, 0.0, 0.0], false).unwrap();
+        let sprint = plan([7.0, 0.0, 0.0], [10.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(
+            (walk.move_blend_ratio, run.move_blend_ratio, sprint.move_blend_ratio),
+            (1.0, 2.0, 3.0)
+        );
+        assert!(!walk.snap);
+
+        // The goal leads the peer along its velocity, expressed in the leader's local frame.
+        assert!((walk.offset[0] - 11.5).abs() < 1e-3 && walk.offset[1].abs() < 1e-3);
+
+        // A lagging proxy gets a speed bump; a far-away proxy is snapped first.
+        assert_eq!(plan([1.8, 0.0, 0.0], [7.0, 0.0, 0.0], false).unwrap().move_blend_ratio, 2.0);
+        assert!(plan([1.8, 0.0, 0.0], [2.0, 0.0, 0.0], false).unwrap().snap);
+    }
 
     static ORIG_HITS: AtomicU32 = AtomicU32::new(0);
     static CB_HITS: AtomicU32 = AtomicU32::new(0);
